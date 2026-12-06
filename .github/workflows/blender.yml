@@ -1,0 +1,58 @@
+name: Blender 3D Shorts (render farm)
+# HQ's 3D graphics Shorts (studio/blender/make3d.py). Free minutes: this repo is public, code + specs stay in private HQ.
+# Trigger: push a file 3d/queue/<slug>.txt whose only line is the HQ spec path (studio/blender/specs/<slug>.json).
+# 8 jobs render 1/8 of the frames each, then one job stitches and pushes studio/out/3d/<slug>.mp4 back to HQ.
+on:
+  push: {paths: ['3d/queue/**']}
+  workflow_dispatch:
+    inputs: {spec: {description: "HQ spec path, e.g. studio/blender/specs/read-any-lens.json", required: true}}
+permissions: {contents: read}
+concurrency: {group: blender, cancel-in-progress: false}
+env: {APT: "libxkbcommon0 libsm6 libxi6 libxxf86vm1 libxfixes3 libxrender1 libgl1 libegl1 ffmpeg"}
+jobs:
+  plan:
+    runs-on: ubuntu-latest
+    outputs: {spec: "${{ steps.s.outputs.spec }}"}
+    steps:
+      - uses: actions/checkout@v4
+        with: {fetch-depth: 2}
+      - id: s
+        run: |
+          if [ -n "${{ inputs.spec }}" ]; then s="${{ inputs.spec }}"; else
+            f=$(git diff --name-only HEAD~1 HEAD -- 3d/queue | tail -1); s=$(head -1 "$f" | tr -d '\r\n '); fi
+          case "$s" in studio/blender/specs/*.json) echo "spec=$s" >> "$GITHUB_OUTPUT";; *) echo "bad spec: $s"; exit 1;; esac
+  render:
+    needs: plan
+    runs-on: ubuntu-latest
+    timeout-minutes: 40
+    strategy: {matrix: {chunk: [0, 1, 2, 3, 4, 5, 6, 7]}, fail-fast: true}
+    steps:
+      - uses: actions/checkout@v4
+        with: {repository: lewiswhitter/HQ, token: "${{ secrets.HQ_PAT }}"}
+      - uses: actions/setup-python@v5
+        with: {python-version: "3.11", cache: pip, cache-dependency-path: studio/blender/make3d.py}
+      - run: sudo apt-get update -qq && sudo apt-get install -y -qq $APT >/dev/null && pip install -q bpy==5.0.1
+      - run: |
+          n=$(python3 -c "import json;print(round(json.load(open('${{ needs.plan.outputs.spec }}'))['duration']*24)+1)")
+          per=$(( (n + 7) / 8 )); a=$(( ${{ matrix.chunk }} * per + 1 )); b=$(( a + per - 1 ))
+          python studio/blender/make3d.py "${{ needs.plan.outputs.spec }}" frames --frames $a-$b
+      - uses: actions/upload-artifact@v4
+        with: {name: "frames-${{ matrix.chunk }}", path: frames/, retention-days: 1}
+  stitch:
+    needs: [plan, render]
+    runs-on: ubuntu-latest
+    timeout-minutes: 20
+    permissions: {contents: read}
+    steps:
+      - uses: actions/checkout@v4
+        with: {repository: lewiswhitter/HQ, token: "${{ secrets.HQ_PAT }}"}
+      - uses: actions/setup-python@v5
+        with: {python-version: "3.11", cache: pip, cache-dependency-path: studio/blender/make3d.py}
+      - run: sudo apt-get update -qq && sudo apt-get install -y -qq $APT >/dev/null && pip install -q bpy==5.0.1
+      - uses: actions/download-artifact@v4
+        with: {pattern: "frames-*", path: frames, merge-multiple: true}
+      - run: |
+          spec="${{ needs.plan.outputs.spec }}"; slug=$(basename "$spec" .json); mkdir -p studio/out/3d
+          python studio/blender/make3d.py "$spec" "studio/out/3d/$slug.mp4" --stitch frames
+          git config user.name hq-studio; git config user.email hq-studio@users.noreply.github.com
+          git add "studio/out/3d/$slug.mp4" && git commit -m "Studio 3D: rendered $slug" && git pull --rebase -q && git push
